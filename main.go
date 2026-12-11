@@ -32,6 +32,7 @@ var keys = map[int]int{
 }
 
 var keyboard keybd_event.KeyBonding
+var keyboardMu sync.Mutex
 
 func main() {
 	ctx := gousb.NewContext()
@@ -41,21 +42,39 @@ func main() {
 	})
 
 	if err != nil {
-		log.Fatal("Could not find any devices")
+		for _, device := range devices {
+			device.Close()
+		}
+		log.Printf("Could not open devices: %v", err)
+		return
 	}
 
 	log.Printf("Detected %d devices", len(devices))
+	if len(devices) == 0 {
+		return
+	}
 
 	keyboard, err = keybd_event.NewKeyBonding()
 	if err != nil {
-		log.Fatalf("There was a problem simulting key presses. The error was: %s", err)
+		for _, device := range devices {
+			device.Close()
+		}
+		log.Printf("There was a problem simulating key presses: %v", err)
+		return
 	}
 
 	var wg sync.WaitGroup
-	wg.Add(len(devices))
-
 	for i, device := range devices {
-		go loadController(device, i+1)
+		if _, ok := keys[i+1]; !ok {
+			log.Printf("Ignoring unsupported controller %d", i+1)
+			closeDevice(device, i+1)
+			continue
+		}
+		wg.Add(1)
+		go func(device *gousb.Device, number int) {
+			defer wg.Done()
+			loadController(device, number)
+		}(device, i+1)
 	}
 
 	wg.Wait()
@@ -63,23 +82,28 @@ func main() {
 
 func loadController(device *gousb.Device, controllerNumber int) {
 	defer closeDevice(device, controllerNumber)
+	if err := device.SetAutoDetach(true); err != nil {
+		log.Printf("Unable to enable auto-detach for controller %d: %v", controllerNumber, err)
+		return
+	}
 	configuration, err := device.Config(1)
 	if err != nil {
-		log.Panicf("Error getting configuration for controller %d: %v", controllerNumber, err)
+		log.Printf("Error getting configuration for controller %d: %v", controllerNumber, err)
+		return
 	}
 	defer closeConfiguration(configuration, controllerNumber)
 
-	device.SetAutoDetach(true)
-
 	intf, err := configuration.Interface(0, 0)
 	if err != nil {
-		log.Panicf("Error reading interface for controller %d: %v", controllerNumber, err)
+		log.Printf("Error reading interface for controller %d: %v", controllerNumber, err)
+		return
 	}
 	defer closeInterface(intf, controllerNumber)
 
 	endpoint, err := intf.InEndpoint(1)
 	if err != nil {
-		log.Panicf("Error reading endpoint for controller %d: %v", controllerNumber, err)
+		log.Printf("Error reading endpoint for controller %d: %v", controllerNumber, err)
+		return
 	}
 
 	buffer := make([]byte, 10*endpoint.Desc.MaxPacketSize)
@@ -94,10 +118,12 @@ func loadController(device *gousb.Device, controllerNumber int) {
 	for {
 		bytes, err := endpoint.Read(buffer)
 		if err != nil {
-			log.Panicf("Unable to read from controller %d. The error was: %s", controllerNumber, err)
+			log.Printf("Unable to read from controller %d: %v", controllerNumber, err)
+			return
 		}
-		if bytes == 0 {
-			log.Panicf("Received 0 bytes from controller %d", controllerNumber)
+		if bytes < 4 {
+			log.Printf("Ignoring short packet from controller %d: %d bytes", controllerNumber, bytes)
+			continue
 		}
 
 		// the 4th byte is the one we're interested in. The bits are organised as follows:
@@ -171,10 +197,16 @@ func clearBit(input byte, pos uint) byte {
 }
 
 func sendKeyPress(key int) {
+	keyboardMu.Lock()
+	defer keyboardMu.Unlock()
 	keyboard.SetKeys(key)
-	keyboard.Press()
-	keyboard.Release()
-	keyboard.Clear()
+	defer keyboard.Clear()
+	if err := keyboard.Press(); err != nil {
+		log.Printf("Unable to press key %d: %v", key, err)
+	}
+	if err := keyboard.Release(); err != nil {
+		log.Printf("Unable to release key %d: %v", key, err)
+	}
 }
 
 func closeConfiguration(configuration *gousb.Config, controller int) {
